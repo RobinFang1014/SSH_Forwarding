@@ -6,6 +6,8 @@ public class SshConfig
     public string User { get; set; } = "";
     public string Host { get; set; } = "";
     public string Port { get; set; } = "";
+    /// <summary>信任的 Jump Server host key 指紋（"SHA256:..."）。空白表示尚未確認。</summary>
+    public string HostKey { get; set; } = "";
 }
 
 /// <summary>單一端口轉發設定（config.txt 的一行）。</summary>

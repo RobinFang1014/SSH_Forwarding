@@ -51,6 +51,7 @@ public class ConfigService
                 if (TryMatch(line, @"^User\s*=\s*(.+)$", out var m)) { ssh.User = m.Groups[1].Value.Trim(); continue; }
                 if (TryMatch(line, @"^Host\s*=\s*(.+)$", out m)) { ssh.Host = m.Groups[1].Value.Trim(); continue; }
                 if (TryMatch(line, @"^Port\s*=\s*(\d+)$", out m)) { ssh.Port = m.Groups[1].Value.Trim(); continue; }
+                if (TryMatch(line, @"^HostKey\s*=\s*(.+)$", out m)) { ssh.HostKey = m.Groups[1].Value.Trim(); continue; }
                 if (line.StartsWith("["))
                 {
                     inSsh = false; // 進入新 section — 這行本身是 forward 條目，fall through 到下方解析
@@ -88,6 +89,7 @@ public class ConfigService
         sb.AppendLine($"User={ssh.User}");
         sb.AppendLine($"Host={ssh.Host}");
         if (!string.IsNullOrEmpty(ssh.Port)) sb.AppendLine($"Port={ssh.Port}");
+        if (!string.IsNullOrEmpty(ssh.HostKey)) sb.AppendLine($"HostKey={ssh.HostKey}");
         sb.AppendLine();
         foreach (var c in configs)
         {

@@ -262,7 +262,17 @@ public class MainViewModel : INotifyPropertyChanged
 
             SetResult("Result: Connecting...", Brushes.DarkBlue);
             // 背景執行連線（避免凍結 UI）
-            var (success, error) = await Task.Run(() => _ssh.Connect(Ssh, password, totp));
+            var ssh = Ssh;
+            var (success, error) = await Task.Run(() => _ssh.Connect(ssh, password, totp));
+
+            // 第一次連線：請使用者核對指紋，確認後才儲存並重試（前一次尚未送出密碼/2FA，可直接沿用）。
+            // 指紋「不符」時不提供略過選項，必須到 SSH Settings 手動更新。
+            if (!success && _ssh.UnknownHostKey is { } fingerprint && ConfirmHostKey(ssh, fingerprint))
+            {
+                ssh.HostKey = fingerprint;
+                SaveConfig();
+                (success, error) = await Task.Run(() => _ssh.Connect(ssh, password, totp));
+            }
 
             if (success)
             {
@@ -285,6 +295,16 @@ public class MainViewModel : INotifyPropertyChanged
         }
         RefreshStatus();
     }
+
+    /// <summary>顯示 server 指紋，請使用者向管理者核對後決定是否信任（預設 No）。</summary>
+    private static bool ConfirmHostKey(SshConfig ssh, string fingerprint)
+        => MessageBox.Show(
+            $"第一次連線到 {ssh.Host}，請核對 host key 指紋：\n\n{fingerprint}\n\n" +
+            "請與 Jump Server 管理者提供的指紋比對，一致才按「是」。\n" +
+            "若不一致或無法確認，請按「否」（密碼與 2FA 碼尚未送出）。\n\n" +
+            "是否信任並儲存此 host key？",
+            "確認 Host Key", MessageBoxButton.YesNo, MessageBoxImage.Warning, MessageBoxResult.No)
+           == MessageBoxResult.Yes;
 
     /// <summary>App 退出時清理：停止計時器 + 斷開 SSH。</summary>
     public void ShutdownSsh()

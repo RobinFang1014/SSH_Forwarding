@@ -21,7 +21,7 @@
 | **.NET SDK** | 10.0.401 | 由 `global.json` 指定 |
 | **框架** | .NET 10.0 Windows Desktop | WPF 應用開發 |
 | **UI** | WPF + Windows Forms | WPF 介面；Windows Forms 僅用於系統匣圖示 |
-| **SSH Library** | SSH.NET 2026.0.0 | SSH 連線與端口轉發（不需 ssh.exe） |
+| **SSH Library** | SSH.NET 2026.0.1 | SSH 連線與端口轉發（不需 ssh.exe） |
 | **IDE** | Visual Studio 2022+ | C# 開發環境 |
 
 ### 專案配置
@@ -38,7 +38,7 @@
 
 ## 📦 依賴套件
 
-- **SSH.NET** (2026.0.0) - 提供 SSH 協定支援與端口轉發功能
+- **SSH.NET** (2026.0.1) - 提供 SSH 協定支援與端口轉發功能
 
 ## 🚀 快速開始
 
@@ -137,6 +137,7 @@ dotnet run
 User=your_account
 Host=jump.example.com
 Port=22
+HostKey=SHA256:<Jump Server 指紋>
 
 [http] UUT_Node|8080:192.168.1.1:80|AUTO
 [ssh] UUT_Shell|2222:192.168.1.1:22
@@ -144,6 +145,7 @@ Port=22
 
 轉發規則格式：`[類型] 名稱|本地Port:遠端IP:遠端Port[|AUTO]`
 
+- **HostKey**：信任的 Jump Server host key 指紋；留空時會在下次連線要求確認並自動寫入
 - **類型**：自由填寫，`http` / `ssh` / `rdp` / `gdb` / `cscript` 會顯示對應圖示
 - **遠端 IP**：目前僅支援 IPv4 位址
 - **AUTO**：連線 Jump Server 後自動啟動此轉發
@@ -196,8 +198,15 @@ Port=22
 
 僅支援 **密碼 + 2FA**（SSH keyboard-interactive）：
 
-- Server 提示文字含 `password` 或 `passphrase` 時，送出密碼
-- 其他提示一律送出 2FA 驗證碼
+- 提示文字含 `verification`、`code`、`token`、`one-time`、`OTP` 等字樣時，送出 2FA 驗證碼
+- 提示文字含 `password` 或 `passphrase` 時，送出密碼
+- 無法辨識的提示會中止連線並顯示提示內容，不送出任何憑證（關鍵字清單在 `SshService.cs`）
+
+### Host key 驗證
+
+- 第一次連線會顯示 server 的 SHA256 指紋，請與 Jump Server 管理者提供的指紋核對後再信任
+- 之後指紋不符會拒絕連線，且不會送出密碼與 2FA 碼
+- Server 確實更換 host key 時，請到「⚙ SSH 設定」更新或清空 Host Key 欄位
 
 不支援 SSH 金鑰登入。斷線後需重新輸入密碼與新的 2FA 驗證碼。
 

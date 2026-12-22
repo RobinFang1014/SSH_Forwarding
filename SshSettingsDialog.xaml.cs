@@ -1,5 +1,6 @@
 using System.Windows;
 using BIOSForwardManager.Models;
+using BIOSForwardManager.Services;
 
 namespace BIOSForwardManager;
 
@@ -8,12 +9,16 @@ public partial class SshSettingsDialog : Window
 {
     public SshConfig? Result { get; private set; }
 
+    private readonly SshConfig _current;
+
     public SshSettingsDialog(SshConfig current)
     {
         InitializeComponent();
+        _current = current;
         UserBox.Text = current.User;
         HostBox.Text = current.Host;
         PortBox.Text = current.Port;
+        HostKeyBox.Text = current.HostKey;
     }
 
     private void OnSaveClick(object sender, RoutedEventArgs e)
@@ -28,11 +33,21 @@ public partial class SshSettingsDialog : Window
             MessageBox.Show("Port must be a number.", "Validation Error");
             return;
         }
+        string host = HostBox.Text.Trim();
+        string port = PortBox.Text.Trim();
+        string hostKey = SshService.NormalizeHostKey(HostKeyBox.Text);
+
+        // 換了 server 但沒有改指紋 → 舊指紋不適用，清空並於下次連線重新確認
+        bool serverChanged = !string.Equals(host, _current.Host, StringComparison.OrdinalIgnoreCase)
+            || port != _current.Port;
+        if (serverChanged && hostKey == SshService.NormalizeHostKey(_current.HostKey)) hostKey = "";
+
         Result = new SshConfig
         {
             User = UserBox.Text.Trim(),
-            Host = HostBox.Text.Trim(),
-            Port = PortBox.Text.Trim()
+            Host = host,
+            Port = port,
+            HostKey = hostKey
         };
         DialogResult = true;
     }

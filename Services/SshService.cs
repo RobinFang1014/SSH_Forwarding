@@ -30,6 +30,41 @@ public class SshService : IDisposable
 
     private int _disconnectFired;
 
+    /// <summary>
+    /// 最近一次 Connect 因「尚未設定信任的 host key」而中止時，server 提供的指紋（"SHA256:..."）；其他情況為 null。
+    /// host key 檢查在認證之前，因此中止時密碼與 2FA 碼都還沒送出。
+    /// </summary>
+    public string? UnknownHostKey { get; private set; }
+
+    /// <summary>統一指紋格式為 "SHA256:base64"（去掉結尾 '='）；空白回傳空字串。</summary>
+    public static string NormalizeHostKey(string? value)
+    {
+        string v = (value ?? "").Trim();
+        if (v.StartsWith("SHA256:", StringComparison.OrdinalIgnoreCase)) v = v[7..].Trim();
+        v = v.TrimEnd('=');
+        return v.Length == 0 ? "" : "SHA256:" + v;
+    }
+
+    private static readonly string[] OtpPromptKeywords =
+    {
+        "one-time", "one time", "otp", "verification", "passcode", "2fa", "mfa",
+        "factor", "authenticator", "token", "code", "驗證碼", "验证码"
+    };
+
+    private static readonly string[] PasswordPromptKeywords = { "password", "passphrase", "密碼", "密码" };
+
+    /// <summary>
+    /// 依 server 的提示文字決定要回覆的內容；看不懂的提示回傳 null（呼叫端須中止，不可亂送憑證）。
+    /// 先判斷 2FA：常見的 "One-time password" 也含有 "password"。
+    /// </summary>
+    public static string? AnswerPrompt(string? request, string password, string totpCode)
+    {
+        string r = request ?? "";
+        if (OtpPromptKeywords.Any(k => r.Contains(k, StringComparison.OrdinalIgnoreCase))) return totpCode;
+        if (PasswordPromptKeywords.Any(k => r.Contains(k, StringComparison.OrdinalIgnoreCase))) return password;
+        return null;
+    }
+
     private void RaiseLog(string msg) => Log?.Invoke($"[{DateTime.Now:HH:mm:ss}] {msg}");
 
     // 注意：SSH.NET 2026.0.0 的 ErrorOccurred 參數型別是 Renci.SshNet.Common.ExceptionEventArgs
@@ -51,6 +86,9 @@ public class SshService : IDisposable
     {
         if (IsConnected) return (true, "Already connected.");
 
+        UnknownHostKey = null;
+        string? hostKeyError = null;
+
         try
         {
             // 斷線後重連：清理殘留的舊轉發（否則舊 listener 仍佔著本機 port，StartAuto 會跳過）、
@@ -68,12 +106,36 @@ public class SshService : IDisposable
             {
                 foreach (var prompt in e.Prompts)
                 {
-                    string pl = (prompt.Request ?? "").ToLower();
-                    prompt.Response = (pl.Contains("password") || pl.Contains("passphrase")) ? password : totpCode;
+                    // 在此擲出的例外會由 SSH.NET 傳回 Connect()，連線中止且不會送出任何回覆
+                    prompt.Response = AnswerPrompt(prompt.Request, password, totpCode)
+                        ?? throw new InvalidOperationException(
+                            $"Unrecognized authentication prompt: \"{prompt.Request}\". Nothing was sent for it.");
                 }
             };
 
             _client = new SshClient(connectionInfo);
+
+            // Host key 驗證：SSH.NET 在沒有訂閱此事件時會信任任何 server（可被中間人冒充）。
+            // 不符或尚未設定 → 拒絕；此時尚未進入認證，密碼與 2FA 碼不會送出。
+            string expectedHostKey = NormalizeHostKey(ssh.HostKey);
+            _client.HostKeyReceived += (_, e) =>
+            {
+                string actual = NormalizeHostKey(e.FingerPrintSHA256);
+                e.CanTrust = expectedHostKey.Length > 0
+                    && string.Equals(actual, expectedHostKey, StringComparison.Ordinal);
+                if (e.CanTrust) return;
+
+                if (expectedHostKey.Length == 0)
+                {
+                    UnknownHostKey = actual;
+                    hostKeyError = $"Host key not trusted yet: {e.HostKeyName} {actual}";
+                }
+                else
+                {
+                    hostKeyError = $"HOST KEY MISMATCH - possible man-in-the-middle. " +
+                                   $"Expected {expectedHostKey}, got {e.HostKeyName} {actual}";
+                }
+            };
 
             // Keep-alive：等同 OpenSSH 的 ServerAliveInterval 60。
             // 防止 NAT/防火牆把閒置連線砍掉導致 port forward 靜默失效。
@@ -93,10 +155,11 @@ public class SshService : IDisposable
         }
         catch (Exception ex)
         {
-            RaiseLog($"Connection ERROR: {ex.Message}");
+            string error = hostKeyError ?? ex.Message;
+            RaiseLog($"Connection ERROR: {error}");
             try { _client?.Dispose(); } catch { }
             _client = null;
-            return (false, ex.Message);
+            return (false, error);
         }
     }
 
