@@ -52,6 +52,8 @@ public class MainViewModel : INotifyPropertyChanged
                 System.Windows.Input.CommandManager.InvalidateRequerySuggested();
                 // 同步切換 tray icon 狀態（綠點=已連線、灰點=未連線）
                 TrayHelper.Instance?.SetConnected(value);
+                // 斷線（手動或非預期）→ Terminal 的 shell 已失效，標示出來並等待重新接上
+                if (!value) _terminalWindow?.MarkShellEnded("Disconnected");
             }
         }
     }
@@ -504,12 +506,9 @@ public class MainViewModel : INotifyPropertyChanged
         if (!IsConnected) return;
 
         // 已有活著的 Terminal → 直接顯示
-        if (_terminalWindow != null)
+        if (_terminalWindow is { IsShellAlive: true })
         {
-            _terminalWindow.Show();
-            if (_terminalWindow.WindowState == WindowState.Minimized)
-                _terminalWindow.WindowState = WindowState.Normal;
-            _terminalWindow.Activate();
+            ShowTerminal(_terminalWindow);
             return;
         }
 
@@ -520,12 +519,30 @@ public class MainViewModel : INotifyPropertyChanged
             return;
         }
 
-        _terminalWindow = new TerminalWindow(shell, _ssh, $"SSH: {Ssh.User}@{Ssh.Host}");
+        string title = $"SSH: {Ssh.User}@{Ssh.Host}";
+
+        // 視窗還在但 shell 已結束（斷線或 exit）→ 接上新的 shell，保留先前紀錄
+        if (_terminalWindow != null)
+        {
+            _terminalWindow.AttachShell(shell, title);
+            ShowTerminal(_terminalWindow);
+            SetResult("Result: Terminal reconnected.", Brushes.Green);
+            return;
+        }
+
+        _terminalWindow = new TerminalWindow(shell, _ssh, title);
         // 不設 Owner：WPF 中有 Owner 的視窗會永遠蓋在主視窗上面。
         // 獨立視窗才能自由切換前後，主視窗關閉時由 Cleanup() 一併關閉。
         _terminalWindow.Closed += (_, _) => _terminalWindow = null;
         _terminalWindow.Show();
         SetResult("Result: Terminal opened.", Brushes.Green);
+    }
+
+    private static void ShowTerminal(TerminalWindow window)
+    {
+        window.Show();
+        if (window.WindowState == WindowState.Minimized) window.WindowState = WindowState.Normal;
+        window.Activate();
     }
 
     private void OpenSshSettings()

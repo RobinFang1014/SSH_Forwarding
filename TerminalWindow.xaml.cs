@@ -1,9 +1,11 @@
+using System.Text;
 using System.Windows;
 using System.Windows.Threading;
 using Renci.SshNet;
 using Renci.SshNet.Common;
 using BIOSForwardManager.Models;
 using BIOSForwardManager.Services;
+using BIOSForwardManager.Terminal;
 
 namespace BIOSForwardManager;
 
@@ -15,20 +17,27 @@ namespace BIOSForwardManager;
 /// </summary>
 public partial class TerminalWindow : Window
 {
-    private readonly ShellStream _shell;
     private readonly SshService _ssh;
+    private ShellStream _shell;
+    private string _baseTitle;
+    private bool _shellEnded;
+
+    /// <summary>目前的 shell 是否仍可使用。斷線或輸入 exit 後為 false，需以 <see cref="AttachShell"/> 接上新的 shell。</summary>
+    public bool IsShellAlive => !_shellEnded && _shell.CanWrite;
 
     public TerminalWindow(ShellStream shell, SshService ssh, string title)
     {
         InitializeComponent();
         _shell = shell;
         _ssh = ssh;
+        _baseTitle = title;
         Title = title;
 
         // 遠端輸出 → 終端機。
         // 注意：ShellStream.Read 是非阻塞的（無資料時立即回 0），不能用讀取迴圈；
         // 必須訂閱 DataReceived 事件（channel 每收到資料就觸發）。
         _shell.DataReceived += OnShellDataReceived;
+        _shell.Closed += OnShellClosed;
 
         // 鍵盤輸入 → shell。
         // 注意：必須用 Write(string)（立即 SendData）；
@@ -45,7 +54,7 @@ public partial class TerminalWindow : Window
         // resize → SIGWINCH（通知遠端 PTY 新尺寸）
         Term.ShellSizeChanged += (rows, cols) =>
         {
-            _ssh.SendWindowChange(_shell, (uint)cols, (uint)rows, (uint)(cols * 8), (uint)(rows * 17));
+            SendSize(rows, cols);
         };
 
         Loaded += (_, _) =>
@@ -62,6 +71,53 @@ public partial class TerminalWindow : Window
         // scroll bar 同步（滾輪/新輸出/resize → 更新 bar；拖 bar → 設定 offset）
         Term.ScrollStateChanged += SyncScrollBar;
         SyncScrollBar();
+    }
+
+    private void SendSize(int rows, int cols)
+    {
+        if (IsShellAlive)
+            _ssh.SendWindowChange(_shell, (uint)cols, (uint)rows, (uint)(cols * 8), (uint)(rows * 17));
+    }
+
+    /// <summary>接上新的 shell，沿用此視窗與先前的紀錄。</summary>
+    public void AttachShell(ShellStream shell, string title)
+    {
+        MarkShellEnded("Shell closed");
+        ReleaseShell();
+
+        _shell = shell;
+        _baseTitle = title;
+        _shellEnded = false;
+        Title = title;
+        _shell.DataReceived += OnShellDataReceived;
+        _shell.Closed += OnShellClosed;
+        SendSize(Term.Buffer.Rows, Term.Buffer.Cols); // 新 shell 預設 80x24，立即同步成目前視窗大小
+        Term.Focus();
+    }
+
+    /// <summary>標示 shell 已結束：還原畫面狀態並顯示提示。視窗保留，仍可捲動與複製紀錄。</summary>
+    public void MarkShellEnded(string reason)
+    {
+        if (_shellEnded) return;
+        _shellEnded = true;
+        Title = $"{_baseTitle} ({reason})";
+        byte[] text = Encoding.UTF8.GetBytes(
+            $"{TerminalParser.SoftResetSequence}\r\n[{reason} - click Terminal in the main window to continue]\r\n");
+        Term.Write(text, 0, text.Length);
+    }
+
+    /// <summary>shell 正常結束（例如輸入 exit）。整條 SSH 斷線時不會觸發，由 MainViewModel 通知。</summary>
+    private void OnShellClosed(object? sender, EventArgs e)
+        => Dispatcher.BeginInvoke(new Action(() =>
+        {
+            if (ReferenceEquals(sender, _shell)) MarkShellEnded("Shell closed");
+        }));
+
+    private void ReleaseShell()
+    {
+        _shell.DataReceived -= OnShellDataReceived;
+        _shell.Closed -= OnShellClosed;
+        try { _shell.Dispose(); } catch { }
     }
 
     /// <summary>把 scroll bar 同步到終端機捲動狀態（offset / scrollback 數量 / 可見列數）。</summary>
@@ -113,14 +169,17 @@ public partial class TerminalWindow : Window
         if (e.Data == null || e.Data.Length == 0) return;
         try
         {
-            Dispatcher.Invoke(() => Term.Write(e.Data, 0, e.Data.Length));
+            Dispatcher.Invoke(() =>
+            {
+                // 忽略已結束的舊 shell 延遲送達的輸出
+                if (ReferenceEquals(sender, _shell) && !_shellEnded) Term.Write(e.Data, 0, e.Data.Length);
+            });
         }
         catch { /* 視窗已關閉 */ }
     }
 
     private void OnWindowClosing(object? sender, System.ComponentModel.CancelEventArgs e)
     {
-        _shell.DataReceived -= OnShellDataReceived;
-        try { _shell.Dispose(); } catch { }
+        ReleaseShell();
     }
 }

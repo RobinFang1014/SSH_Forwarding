@@ -37,6 +37,13 @@ public class TerminalParser
         _buffer = buffer ?? throw new ArgumentNullException(nameof(buffer));
     }
 
+    /// <summary>
+    /// shell 結束時餵入：中止解析到一半的序列（ESC \\），離開 alt screen、還原捲動區/自動換行/游標/顏色，
+    /// 使下一個 shell 從正常狀態接續，scrollback 保留。
+    /// </summary>
+    public const string SoftResetSequence =
+        "\x1b\\\x1b[?1049l\x1b[s\x1b[r\x1b[u\x1b[?7h\x1b[?25h\x1b[0m";
+
     /// <summary>餵入一段 byte（可跨多次呼叫；UTF-8 多 byte 字元會正確拼接）。</summary>
     public void Feed(byte[] data, int offset, int count)
     {
