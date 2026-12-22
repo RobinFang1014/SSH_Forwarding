@@ -60,6 +60,45 @@ public class TerminalBuffer
         return cells[col];
     }
 
+    // ===== 絕對行號（scrollback + 目前畫面視為一個連續串流，供選取使用）=====
+
+    /// <summary>最舊一行的絕對行號。舊行被裁掉時遞增，因此同一行內容的行號不變。</summary>
+    public long FirstLineNumber { get; private set; }
+
+    /// <summary>總行數（scrollback + 畫面）。</summary>
+    public int LineCount => _scrollback.Count + _rows;
+
+    /// <summary>行號與內容的對應失效時遞增（resize/reflow、清除 scrollback、切換 alt screen、重置）。</summary>
+    public int LayoutVersion { get; private set; }
+
+    public TerminalCell GetLineCell(long line, int col)
+    {
+        long idx = line - FirstLineNumber;
+        if (idx < 0 || idx >= LineCount) return TerminalCell.Default(_fgDefault, _bgDefault);
+        return idx < _scrollback.Count
+            ? GetScrollbackCell((int)idx, col)
+            : GetCell((int)(idx - _scrollback.Count), col);
+    }
+
+    /// <summary>此行是否因寬度不足而自動換行（內容續到下一行）。</summary>
+    public bool IsLineWrapped(long line)
+    {
+        long idx = line - FirstLineNumber;
+        if (idx < 0 || idx >= LineCount) return false;
+        if (idx < _scrollback.Count) return _scrollbackWrapped[(int)idx];
+        return !_inAltScreen && _mainWrapped[(int)(idx - _scrollback.Count)];
+    }
+
+    /// <summary>裁掉超出上限的最舊行。</summary>
+    private void TrimScrollback()
+    {
+        int excess = _scrollback.Count - _maxScrollback;
+        if (excess <= 0) return;
+        _scrollback.RemoveRange(0, excess);
+        _scrollbackWrapped.RemoveRange(0, excess);
+        FirstLineNumber += excess;
+    }
+
     public TerminalBuffer(int rows = 24, int cols = 80)
     {
         _rows = Math.Max(1, rows);
@@ -254,8 +293,15 @@ public class TerminalBuffer
             case 2:
             case 3:
                 for (int r = 0; r < _rows; r++) ClearRow(r);
-                if (mode == 3) { _scrollback.Clear(); _scrollbackWrapped.Clear(); }
+                if (mode == 3) { _scrollback.Clear(); _scrollbackWrapped.Clear(); LayoutVersion++; }
                 break;
+        }
+        if (!_inAltScreen)
+        {
+            // 行尾被清掉的列不再續到下一列（否則 reflow / 複製會把不相干的兩行接在一起）
+            int from = mode is 2 or 3 or 1 ? 0 : _cursorRow;
+            int to = mode == 1 ? _cursorRow - 1 : _rows - 1;
+            for (int r = from; r <= to; r++) _mainWrapped[r] = false;
         }
         RaiseChanged();
     }
@@ -277,6 +323,7 @@ public class TerminalBuffer
                 for (int c = 0; c < _cols; c++) buf[baseIdx + c] = ErasedCell;
                 break;
         }
+        if (mode != 1 && !_inAltScreen) _mainWrapped[_cursorRow] = false;
         RaiseChanged();
     }
 
@@ -369,11 +416,7 @@ public class TerminalBuffer
                 _scrollback.Add(cells);
                 _scrollbackWrapped.Add(_mainWrapped[_scrollTop + i]);
             }
-            while (_scrollback.Count > _maxScrollback)
-            {
-                _scrollback.RemoveAt(0);
-                _scrollbackWrapped.RemoveAt(0);
-            }
+            TrimScrollback();
         }
         Array.Copy(buf, (_scrollTop + n) * _cols, buf, _scrollTop * _cols, (_scrollBottom - _scrollTop - n + 1) * _cols);
         for (int r = _scrollBottom - n + 1; r <= _scrollBottom; r++) ClearRow(r);
@@ -430,6 +473,7 @@ public class TerminalBuffer
         _savedCol = _cursorCol;
         _savedCursorValid = true;
         _inAltScreen = true;
+        LayoutVersion++;
         if (clear)
         {
             ClearAll(_alt);
@@ -444,6 +488,7 @@ public class TerminalBuffer
     private void LeaveAltScreen(bool restoreCursor)
     {
         _inAltScreen = false;
+        LayoutVersion++;
         if (restoreCursor && _savedCursorValid)
         {
             _cursorRow = _savedRow;
@@ -516,6 +561,7 @@ public class TerminalBuffer
         _scrollback.Clear();
         _scrollbackWrapped.Clear();
         Array.Clear(_mainWrapped, 0, _mainWrapped.Length);
+        LayoutVersion++;
         RaiseChanged();
     }
 
@@ -548,11 +594,7 @@ public class TerminalBuffer
     public void SetScrollback(int lines)
     {
         _maxScrollback = Math.Max(100, lines);
-        while (_scrollback.Count > _maxScrollback)
-        {
-            _scrollback.RemoveAt(0);
-            _scrollbackWrapped.RemoveAt(0);
-        }
+        TrimScrollback();
     }
 
     /// <summary>調整大小（保留重疊內容）。</summary>
@@ -561,6 +603,7 @@ public class TerminalBuffer
         rows = Math.Max(1, rows);
         cols = Math.Max(1, cols);
         if (rows == _rows && cols == _cols) return;
+        LayoutVersion++;
 
         bool colsChanged = cols != _cols;
         int oldRows = _rows, oldCols = _cols;
@@ -709,11 +752,7 @@ public class TerminalBuffer
             _scrollback.Add(result[k]);
             _scrollbackWrapped.Add(resultWrapped[k]);
         }
-        while (_scrollback.Count > _maxScrollback)
-        {
-            _scrollback.RemoveAt(0);
-            _scrollbackWrapped.RemoveAt(0);
-        }
+        TrimScrollback();
 
         var newMain = new TerminalCell[newRows * newCols];
         var newMainWrapped = new bool[newRows];

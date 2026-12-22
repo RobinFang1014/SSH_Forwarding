@@ -487,10 +487,11 @@ public class MainViewModel : INotifyPropertyChanged
         ResultBrush = brush;
     }
 
-    /// <summary>視窗關閉時清理：停止計時器並斷開 SSH Master。</summary>
+    /// <summary>主視窗關閉時清理：停止計時器、關閉 Terminal（否則程式不會結束）並斷開 SSH Master。</summary>
     public void Cleanup()
     {
         _timer.Stop();
+        _terminalWindow?.Close();
         _ssh.StopMaster();
     }
 
@@ -506,6 +507,8 @@ public class MainViewModel : INotifyPropertyChanged
         if (_terminalWindow != null)
         {
             _terminalWindow.Show();
+            if (_terminalWindow.WindowState == WindowState.Minimized)
+                _terminalWindow.WindowState = WindowState.Normal;
             _terminalWindow.Activate();
             return;
         }
@@ -517,10 +520,9 @@ public class MainViewModel : INotifyPropertyChanged
             return;
         }
 
-        _terminalWindow = new TerminalWindow(shell, _ssh, $"SSH: {Ssh.User}@{Ssh.Host}")
-        {
-            Owner = Application.Current.MainWindow
-        };
+        _terminalWindow = new TerminalWindow(shell, _ssh, $"SSH: {Ssh.User}@{Ssh.Host}");
+        // 不設 Owner：WPF 中有 Owner 的視窗會永遠蓋在主視窗上面。
+        // 獨立視窗才能自由切換前後，主視窗關閉時由 Cleanup() 一併關閉。
         _terminalWindow.Closed += (_, _) => _terminalWindow = null;
         _terminalWindow.Show();
         SetResult("Result: Terminal opened.", Brushes.Green);

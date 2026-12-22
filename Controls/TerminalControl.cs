@@ -27,9 +27,13 @@ public class TerminalControl : System.Windows.Controls.Control
     private double _cellWidth, _cellHeight;
     private bool _cursorBlinkVisible = true;
 
-    // 選取（僅在底部/live 時有效）
-    private bool _hasSelection;
-    private (int row, int col) _selAnchor, _selHead;
+    // 選取（以絕對行號記錄，捲動或有新輸出時仍對應同一段內容）
+    private readonly TerminalSelection _selection = new();
+    private readonly DispatcherTimer _dragScrollTimer; // 拖曳超出上/下緣時持續捲動
+
+    // 上次 buffer 變更時的狀態，用來判斷新增了幾行 / 行號是否失效
+    private int _layoutVersion;
+    private long _liveTopLine;
 
     // scrollback 捲動（0 = 底部/live）
     private int _scrollOffset;
@@ -84,6 +88,9 @@ public class TerminalControl : System.Windows.Controls.Control
         };
         _cursorTimer.Start();
 
+        _dragScrollTimer = new DispatcherTimer { Interval = TimeSpan.FromMilliseconds(50) };
+        _dragScrollTimer.Tick += (_, _) => OnDragScrollTick();
+
         Loaded += (_, _) =>
         {
             MeasureCell();
@@ -100,6 +107,20 @@ public class TerminalControl : System.Windows.Controls.Control
 
     private void OnBufferChanged()
     {
+        long liveTop = _buffer.FirstLineNumber + _buffer.Scrollback.Count;
+        if (_layoutVersion != _buffer.LayoutVersion)
+        {
+            _layoutVersion = _buffer.LayoutVersion;
+            _selection.Clear(); // 行號已不對應原內容
+        }
+        else if (_scrollOffset > 0)
+        {
+            // 正在看歷史：有新輸出時固定在原本的內容，不被往上推走
+            _scrollOffset += (int)(liveTop - _liveTopLine);
+        }
+        _liveTopLine = liveTop;
+        _scrollOffset = Math.Clamp(_scrollOffset, 0, _buffer.Scrollback.Count);
+
         _cursorBlinkVisible = true; // 新輸出時重設閃爍相位
         InvalidateVisual();
         ScrollStateChanged?.Invoke(); // scrollback 數量可能變化
@@ -142,29 +163,42 @@ public class TerminalControl : System.Windows.Controls.Control
     }
 
     /// <summary>取得目前選取的文字（無選取回空字串）。</summary>
-    public string GetSelectionText()
-    {
-        if (!_hasSelection) return string.Empty;
-        (int r1, int c1) = _selAnchor;
-        (int r2, int c2) = _selHead;
-        if (r1 > r2 || (r1 == r2 && c1 > c2))
-            ((r1, c1), (r2, c2)) = ((r2, c2), (r1, c1));
-        var sb = new StringBuilder();
-        for (int r = r1; r <= r2; r++)
-        {
-            int cStart = (r == r1) ? c1 : 0;
-            int cEnd = (r == r2) ? c2 : _buffer.Cols - 1;
-            for (int c = cStart; c <= cEnd; c++)
-                sb.Append(_buffer.GetCell(r, c).Ch);
-            if (r < r2) sb.Append('\n');
-        }
-        return sb.ToString();
-    }
+    public string GetSelectionText() => _selection.GetText(_buffer);
 
     public void ClearSelection()
     {
-        _hasSelection = false;
+        _selection.Clear();
         InvalidateVisual();
+    }
+
+    /// <summary>複製選取內容並取消選取；剪貼簿被其他程式佔用時保留選取，可再試一次。</summary>
+    private void CopySelection()
+    {
+        string text = GetSelectionText();
+        if (text.Length > 0)
+        {
+            try { Clipboard.SetDataObject(text, true); }
+            catch (System.Runtime.InteropServices.ExternalException) { return; }
+        }
+        ClearSelection();
+    }
+
+    /// <summary>把剪貼簿文字送進 shell。換行統一成 CR（等同按 Enter），避免 CRLF 被當成兩次 Enter。</summary>
+    private void PasteClipboard()
+    {
+        string text;
+        try { text = Clipboard.GetText(); }
+        catch (System.Runtime.InteropServices.ExternalException) { return; }
+        if (text.Length > 0) SendInput(text.Replace("\r\n", "\r").Replace('\n', '\r'));
+    }
+
+    /// <summary>送出使用者輸入：取消選取並回到底部。</summary>
+    private void SendInput(string input)
+    {
+        _selection.Clear();
+        SetScrollOffset(0);
+        InvalidateVisual();
+        Input?.Invoke(input);
     }
 
     /// <summary>
@@ -271,7 +305,7 @@ public class TerminalControl : System.Windows.Controls.Control
                 DrawBufferRow(dc, lineIdx - scrollCount, y, visibleCols);
         }
 
-        DrawSelection(dc, visibleRows, visibleCols);
+        DrawSelection(dc, _buffer.FirstLineNumber + firstLine, visibleRows, visibleCols);
         DrawCursor(dc, visibleRows, visibleCols);
     }
 
@@ -374,22 +408,15 @@ public class TerminalControl : System.Windows.Controls.Control
         dc.DrawText(ft, new Point(startCol * _cellWidth, y));
     }
 
-    private void DrawSelection(DrawingContext dc, int visibleRows, int visibleCols)
+    private void DrawSelection(DrawingContext dc, long firstLine, int visibleRows, int visibleCols)
     {
-        if (!_hasSelection || _scrollOffset != 0) return;
-        (int r1, int c1) = _selAnchor;
-        (int r2, int c2) = _selHead;
-        if (r1 > r2 || (r1 == r2 && c1 > c2))
-            ((r1, c1), (r2, c2)) = ((r2, c2), (r1, c1));
+        if (!_selection.HasSelection) return;
         var highlight = new SolidColorBrush(Color.FromArgb(0x66, 0x26, 0x4F, 0x78));
-        for (int r = r1; r <= r2 && r < visibleRows; r++)
+        for (int r = 0; r < visibleRows; r++)
         {
-            int cStart = (r == r1) ? c1 : 0;
-            int cEnd = (r == r2) ? c2 : visibleCols - 1;
-            if (cEnd >= visibleCols) cEnd = visibleCols - 1;
-            if (cStart > cEnd) continue;
+            if (!_selection.TryGetColumns(firstLine + r, visibleCols, out int start, out int end)) continue;
             dc.DrawRectangle(highlight, null,
-                new Rect(cStart * _cellWidth, r * _cellHeight, (cEnd - cStart + 1) * _cellWidth, _cellHeight));
+                new Rect(start * _cellWidth, r * _cellHeight, (end - start + 1) * _cellWidth, _cellHeight));
         }
     }
 
@@ -409,40 +436,27 @@ public class TerminalControl : System.Windows.Controls.Control
 
     protected override void OnPreviewKeyDown(KeyEventArgs e)
     {
-        // 有選取時 Ctrl+C = 複製（不送 shell）
-        if (e.Key == Key.C && (Keyboard.Modifiers & ModifierKeys.Control) != 0 && _hasSelection)
+        // 有選取時 Ctrl+C = 複製（不送 shell）；沒有選取時 Ctrl+C 才是中斷，Ctrl+Shift+C 不動作
+        if (e.Key == Key.C && (Keyboard.Modifiers & ModifierKeys.Control) != 0
+            && (_selection.HasSelection || (Keyboard.Modifiers & ModifierKeys.Shift) != 0))
         {
-            string text = GetSelectionText();
-            if (text.Length > 0)
-            {
-                try { Clipboard.SetText(text); } catch { }
-                e.Handled = true;
-                return;
-            }
+            if (_selection.HasSelection) CopySelection();
+            e.Handled = true;
+            return;
         }
 
         // Ctrl+V = 貼上（把剪貼簿文字送進 shell）
         if (e.Key == Key.V && (Keyboard.Modifiers & ModifierKeys.Control) != 0)
         {
-            try
-            {
-                string text = Clipboard.GetText();
-                if (text.Length > 0)
-                {
-                    _scrollOffset = 0;
-                    Input?.Invoke(text);
-                    e.Handled = true;
-                    return;
-                }
-            }
-            catch { }
+            PasteClipboard();
+            e.Handled = true;
+            return;
         }
 
         string? input = KeyToInput(e.Key, Keyboard.Modifiers);
         if (input != null)
         {
-            _scrollOffset = 0; // 輸入時回到底部
-            Input?.Invoke(input);
+            SendInput(input);
             e.Handled = true;
         }
     }
@@ -559,23 +573,19 @@ public class TerminalControl : System.Windows.Controls.Control
     {
         base.OnMouseLeftButtonDown(e);
         Focus();
-        if (_scrollOffset != 0) return; // 只在底部/live 允許選取
-        var (row, col) = PixelToCell(e.GetPosition(this));
-        _selAnchor = (row, col);
-        _selHead = (row, col);
-        _hasSelection = false;
+        var (line, col) = PixelToCell(e.GetPosition(this));
+        _selection.Begin(line, col);
         CaptureMouse();
+        InvalidateVisual();
     }
 
     protected override void OnMouseMove(MouseEventArgs e)
     {
         base.OnMouseMove(e);
-        if (!IsMouseCaptured || _scrollOffset != 0) return;
-        var (row, col) = PixelToCell(e.GetPosition(this));
-        _selHead = (row, col);
-        if (row != _selAnchor.row || col != _selAnchor.col)
-            _hasSelection = true;
-        InvalidateVisual();
+        if (!IsMouseCaptured) return;
+        var pos = e.GetPosition(this);
+        ExtendSelection(pos);
+        _dragScrollTimer.IsEnabled = pos.Y < 0 || pos.Y > ActualHeight;
     }
 
     protected override void OnMouseLeftButtonUp(MouseButtonEventArgs e)
@@ -584,22 +594,37 @@ public class TerminalControl : System.Windows.Controls.Control
         if (IsMouseCaptured) ReleaseMouseCapture();
     }
 
+    protected override void OnLostMouseCapture(MouseEventArgs e)
+    {
+        base.OnLostMouseCapture(e);
+        _dragScrollTimer.Stop();
+    }
+
+    private void ExtendSelection(Point pos)
+    {
+        var (line, col) = PixelToCell(pos);
+        _selection.Extend(line, col);
+        InvalidateVisual();
+    }
+
+    /// <summary>拖曳到上/下緣之外：持續捲動並延伸選取，離邊緣越遠越快。</summary>
+    private void OnDragScrollTick()
+    {
+        var pos = Mouse.GetPosition(this);
+        double outside = pos.Y < 0 ? -pos.Y : ActualHeight - pos.Y; // 上方為正、下方為負
+        int lines = Math.Clamp((int)(Math.Abs(outside) / Math.Max(1, _cellHeight)) + 1, 1, 10);
+        SetScrollOffset(_scrollOffset + (outside > 0 ? lines : -lines));
+        ExtendSelection(pos);
+    }
+
     protected override void OnMouseRightButtonDown(MouseButtonEventArgs e)
     {
         base.OnMouseRightButtonDown(e);
         Focus();
-        // 右鍵 = 貼上（終端機慣例）
-        try
-        {
-            string text = Clipboard.GetText();
-            if (text.Length > 0)
-            {
-                _scrollOffset = 0;
-                Input?.Invoke(text);
-                e.Handled = true;
-            }
-        }
-        catch { }
+        // 同 Windows 命令列：有選取 = 複製，沒有選取 = 貼上
+        if (_selection.HasSelection) CopySelection();
+        else PasteClipboard();
+        e.Handled = true;
     }
 
     protected override void OnMouseWheel(MouseWheelEventArgs e)
@@ -612,11 +637,17 @@ public class TerminalControl : System.Windows.Controls.Control
         e.Handled = true;
     }
 
-    private (int row, int col) PixelToCell(Point p)
+    /// <summary>畫面最上面一列的絕對行號。</summary>
+    private long FirstVisibleLine(int visibleRows)
+        => _buffer.FirstLineNumber + Math.Max(0, _buffer.LineCount - visibleRows - _scrollOffset);
+
+    /// <summary>像素座標 → （絕對行號, 欄）；超出範圍時取最近的可見格。</summary>
+    private (long line, int col) PixelToCell(Point p)
     {
+        int visibleRows = Math.Max(1, VisibleRows);
         int col = Math.Clamp((int)(p.X / _cellWidth), 0, _buffer.Cols - 1);
-        int row = Math.Clamp((int)(p.Y / _cellHeight), 0, _buffer.Rows - 1);
-        return (row, col);
+        int row = Math.Clamp((int)(p.Y / _cellHeight), 0, visibleRows - 1);
+        return (FirstVisibleLine(visibleRows) + row, col);
     }
 
     private static Brush Freeze(Brush b)
